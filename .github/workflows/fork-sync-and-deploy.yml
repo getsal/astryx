@@ -1,0 +1,217 @@
+
+name: Astryx Fork Sync and Deploy
+
+on:
+  schedule:
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: astryx-fork-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-and-test:
+    if: github.repository == 'getsal/astryx'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    permissions:
+      contents: write
+      issues: write
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Check upstream changes
+        id: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git remote add upstream https://github.com/meta/astryx.git
+          git fetch upstream main --no-tags
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge upstream locally
+        if: steps.upstream.outputs.changed == 'true'
+        run: |
+          git config user.name "astryx-sync[bot]"
+          git config user.email "astryx-sync[bot]@users.noreply.github.com"
+          git merge --no-edit upstream/main
+
+      - name: Setup pnpm
+        if: steps.upstream.outputs.changed == 'true'
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        if: steps.upstream.outputs.changed == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - name: Install dependencies
+        if: steps.upstream.outputs.changed == 'true'
+        run: pnpm install --frozen-lockfile
+
+      - name: Build packages
+        if: steps.upstream.outputs.changed == 'true'
+        run: pnpm build
+
+      - name: Build and verify Sandbox
+        if: steps.upstream.outputs.changed == 'true'
+        run: pnpm -F @astryxdesign/sandbox build
+
+      - name: Validate static output
+        if: steps.upstream.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+
+          OUT=apps/sandbox/out
+
+          test -s "$OUT/index.html"
+          test -s "$OUT/templates/dashboard/embed.html"
+
+          if find "$OUT" -type f -size +26214400c | grep -q .; then
+            echo "Static asset exceeds 25 MiB."
+            exit 1
+          fi
+
+          echo "Static export checks passed."
+
+      - name: Push validated update
+        if: steps.upstream.outputs.changed == 'true'
+        run: git push origin HEAD:main
+
+      - name: Upload validated Sandbox
+        if: steps.upstream.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: astryx-sandbox
+          path: apps/sandbox/out
+          retention-days: 3
+
+    outputs:
+      changed: ${{ steps.upstream.outputs.changed }}
+
+  deploy:
+    needs: sync-and-test
+    if: needs.sync-and-test.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Download validated Sandbox
+        uses: actions/download-artifact@v4
+        with:
+          name: astryx-sandbox
+          path: apps/sandbox/out
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Generate Wrangler configuration
+        run: |
+          cat > wrangler.astryx.jsonc <<'EOF'
+          {
+            "name": "astryx-sandbox",
+            "compatibility_date": "2026-12-08",
+            "workers_dev": false,
+            "preview_urls": false,
+            "assets": {
+              "directory": "./apps/sandbox/out",
+              "html_handling": "auto-trailing-slash",
+              "not_found_handling": "404-page"
+            },
+            "routes": [
+              {
+                "pattern": "astryx.suzuki.foo",
+                "custom_domain": true
+              }
+            ]
+          }
+          EOF
+
+      - name: Deploy to Cloudflare
+        run: |
+          npx --yes wrangler@4.172.1 deploy \
+            --config wrangler.astryx.jsonc
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: Verify Cloudflare Access
+        run: |
+          STATUS=$(curl -sS -o /dev/null \
+            -w '%{http_code}' \
+            https://astryx.suzuki.foo/)
+
+          case "$STATUS" in
+            302|303|401|403)
+              echo "Authentication gate detected."
+              ;;
+            *)
+              echo "Unexpected HTTP status: $STATUS"
+              exit 1
+              ;;
+          esac
+
+  report-failure:
+    needs: [sync-and-test, deploy]
+    if: always() && contains(needs.*.result, 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    permissions:
+      issues: write
+
+    steps:
+      - name: Report failure
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = 'Astryx automated sync/deploy failure';
+            const issues = await github.paginate(
+              github.rest.issues.listForRepo,
+              {
+                ...context.repo,
+                state: 'open',
+                per_page: 100
+              }
+            );
+
+            if (issues.some(issue => issue.title === title)) {
+              core.info('An open failure issue already exists.');
+              return;
+            }
+
+            await github.rest.issues.create({
+              ...context.repo,
+              title,
+              body: [
+                'Automated Astryx update failed.',
+                '',
+                `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+                '',
+                'Inspect the failed stage before retrying.'
+              ].join('\n')
+            });
