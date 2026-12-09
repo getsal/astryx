@@ -11,11 +11,8 @@ import type {ComponentType} from 'react';
 import {routes, type SandboxRoute} from 'virtual:sandbox-routes';
 
 export function findRoute(pathname: string): SandboxRoute | undefined {
-  const normalized = pathname.endsWith('/embed.html')
-    ? pathname.slice(0, -'embed.html'.length)
-    : pathname.endsWith('/')
-      ? pathname
-      : `${pathname}/`;
+  const cleanPath = pathname.replace(/\/embed(?:\.html)?\/?$/, '/');
+  const normalized = cleanPath.endsWith('/') ? cleanPath : `${cleanPath}/`;
   return routes.find(item => item.route === normalized);
 }
 
