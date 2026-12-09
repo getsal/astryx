@@ -105,13 +105,6 @@ jobs:
           path: apps/sandbox/out
           retention-days: 3
 
-      - name: Retrieve Cloudflare credentials
-        uses: bitwarden/sm-action@v2
-        with:
-          access_token: ${{ secrets.BWS_ACCESS_TOKEN }}
-          secrets: |
-            d6c31013-f2c3-4354-a35e-b51b003c4ed3 > CLOUDFLARE_API_TOKEN
-
     outputs:
       changed: ${{ steps.upstream.outputs.changed }}
 
@@ -158,6 +151,14 @@ jobs:
           }
           EOF
 
+     
+      - name: Retrieve Cloudflare credentials
+        uses: bitwarden/sm-action@v2
+        with:
+          access_token: ${{ secrets.BWS_ACCESS_TOKEN }}
+          secrets: |
+            ${{ vars.BWS_CF_SECRET_ID }} > CLOUDFLARE_API_TOKEN
+
       - name: Deploy to Cloudflare
         run: |
           npx --yes wrangler@4.172.1 deploy \
@@ -165,6 +166,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ env.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
 
       - name: Verify Cloudflare Access
         run: |
